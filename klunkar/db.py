@@ -1,4 +1,5 @@
 import json
+from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import date, datetime
 from typing import Any
@@ -41,6 +42,7 @@ def migrate(conn: psycopg.Connection) -> None:
         cur.execute("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS value_filter TEXT[]")
         cur.execute("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS wine_type_filter TEXT[]")
         cur.execute("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS country_filter TEXT[]")
+        cur.execute("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS release_window INT")
         cur.execute("""
             CREATE TABLE IF NOT EXISTS seen_releases (
                 release_date DATE PRIMARY KEY,
@@ -273,25 +275,31 @@ def upsert_wines(conn: psycopg.Connection, wines: list[Wine]) -> None:
         )
 
 
-def get_release_countries(conn: psycopg.Connection, release_date: date) -> list[str]:
-    """Distinct non-null countries present in a release, sorted."""
+def _as_dates(releases: date | Sequence[date]) -> list[date]:
+    return [releases] if isinstance(releases, date) else list(releases)
+
+
+def get_release_countries(conn: psycopg.Connection, releases: date | Sequence[date]) -> list[str]:
+    """Distinct non-null countries present in the given release(s), sorted."""
     with conn.cursor() as cur:
         cur.execute(
             "SELECT DISTINCT country FROM wines "
-            "WHERE release_date = %s AND country IS NOT NULL AND country <> '' "
+            "WHERE release_date = ANY(%s) AND country IS NOT NULL AND country <> '' "
             "ORDER BY country",
-            (release_date,),
+            (_as_dates(releases),),
         )
         return [row[0] for row in cur.fetchall()]
 
 
-def get_release_type_counts(conn: psycopg.Connection, release_date: date) -> dict[str, int]:
-    """Distinct wine_type → count for a release. Missing wine_types are bucketed as 'Annat'."""
+def get_release_type_counts(
+    conn: psycopg.Connection, releases: date | Sequence[date]
+) -> dict[str, int]:
+    """wine_type → distinct wine count. Missing wine_types are bucketed as 'Annat'."""
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT COALESCE(wine_type, 'Annat'), COUNT(*) FROM wines "
-            "WHERE release_date = %s GROUP BY 1",
-            (release_date,),
+            "SELECT COALESCE(wine_type, 'Annat'), COUNT(DISTINCT sb_product_number) FROM wines "
+            "WHERE release_date = ANY(%s) GROUP BY 1",
+            (_as_dates(releases),),
         )
         return {row[0]: row[1] for row in cur.fetchall()}
 
@@ -385,9 +393,12 @@ def get_last_run(
 
 
 def get_wines_with_enrichments(
-    conn: psycopg.Connection, release_date: date
+    conn: psycopg.Connection, releases: date | Sequence[date]
 ) -> list[tuple[Wine, dict[str, dict[str, Any]]]]:
-    """One row per wine; second tuple item is {source_name: payload_dict}."""
+    """One row per (release, wine), newest release first.
+
+    Second tuple item is {source_name: payload_dict}.
+    """
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -402,12 +413,12 @@ def get_wines_with_enrichments(
             LEFT JOIN wine_enrichments e
                 ON e.release_date = w.release_date
                 AND e.sb_product_number = w.sb_product_number
-            WHERE w.release_date = %s
+            WHERE w.release_date = ANY(%s)
             GROUP BY w.release_date, w.sb_product_number, w.sb_product_id,
                      w.name, w.producer, w.sb_url, w.price, w.wine_type, w.country
-            ORDER BY w.sb_product_number
+            ORDER BY w.release_date DESC, w.sb_product_number
             """,
-            (release_date,),
+            (_as_dates(releases),),
         )
         out: list[tuple[Wine, dict[str, dict[str, Any]]]] = []
         for r in cur.fetchall():
@@ -612,9 +623,11 @@ def remove_subscriber(conn: psycopg.Connection, chat_id: int) -> bool:
 
 
 def set_subscriber_preview_date(conn: psycopg.Connection, chat_id: int, release_date: date) -> None:
+    """Select a single release. Replaces any selected release window."""
     with conn.transaction(), conn.cursor() as cur:
         cur.execute(
-            "UPDATE subscribers SET last_preview_date = %s WHERE chat_id = %s",
+            "UPDATE subscribers SET last_preview_date = %s, release_window = NULL "
+            "WHERE chat_id = %s",
             (release_date, chat_id),
         )
 
@@ -624,6 +637,36 @@ def get_subscriber_preview_date(conn: psycopg.Connection, chat_id: int) -> date 
         cur.execute("SELECT last_preview_date FROM subscribers WHERE chat_id = %s", (chat_id,))
         row = cur.fetchone()
         return row[0] if row else None
+
+
+def get_subscriber_release_window(conn: psycopg.Connection, chat_id: int) -> int | None:
+    """How many past releases to list together; 0 = all, None = a single release."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT release_window FROM subscribers WHERE chat_id = %s", (chat_id,))
+        row = cur.fetchone()
+        return row[0] if row else None
+
+
+def set_subscriber_release_window(conn: psycopg.Connection, chat_id: int, window: int) -> None:
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            "UPDATE subscribers SET release_window = %s WHERE chat_id = %s",
+            (window, chat_id),
+        )
+
+
+def get_recent_release_dates(conn: psycopg.Connection, window: int) -> list[date]:
+    """The `window` most recent launched releases with wines, newest first (0 = all)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT release_date FROM wines
+            WHERE release_date <= CURRENT_DATE
+            ORDER BY release_date DESC LIMIT %s
+            """,
+            (window or None,),  # LIMIT NULL = no limit
+        )
+        return [r[0] for r in cur.fetchall()]
 
 
 # ---- Last release helper (replaces get_last_release_wines) --------------

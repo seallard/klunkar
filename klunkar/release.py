@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
@@ -326,7 +327,7 @@ def _format_type_counts(type_counts: dict[str, int]) -> str:
 
 def format_message(
     wines: list[RankedWine],
-    release_date: date,
+    releases: date | Sequence[date],
     *,
     source: Source | str,
     max_price: float | None = None,
@@ -341,12 +342,17 @@ def format_message(
         wines = [w for w in wines if (w.wine.price or 0) <= max_price]
     wines = wines[: config.TOP_N]
 
-    date_str = _escape(_sv_date(release_date))
+    dates = [releases] if isinstance(releases, date) else sorted(releases)
+    is_range = len(dates) > 1
     lines: list[str] = []
     if is_backfill:
         lines.append(f"📬 *Uppdaterad lista* — {_escape(f'{_source_label(source)} finns nu med.')}")
         lines.append("")
-    lines.append(f"🍷 *Tillfälligt sortiment — {date_str}*")
+    if is_range:
+        lines.append(f"🍷 *Tillfälligt sortiment — {len(dates)} senaste släppen*")
+        lines.append(_escape(f"{_sv_date(dates[0])} – {_sv_date(dates[-1])}"))
+    else:
+        lines.append(f"🍷 *Tillfälligt sortiment — {_escape(_sv_date(dates[0]))}*")
     if type_counts:
         lines.append(_escape(_format_type_counts(type_counts)))
     lines.append(_escape(f"Rankas av {_source_label(source)}"))
@@ -361,6 +367,8 @@ def format_message(
     if value_ratings:
         cats = ", ".join(sorted(value_ratings))
         lines.append(_escape(f"Prisvärdhet: {cats}"))
+    if is_range:
+        lines.append(f"_{_escape('Viner från äldre släpp kan vara slutsålda.')}_")
     lines.append("")
 
     for w in wines:
@@ -368,6 +376,8 @@ def format_message(
         name = _escape(wine.name)
         glass = _WINE_GLASS.get(wine.wine_type or "", _DEFAULT_GLASS)
         lines.append(f"{glass} {name}")
+        if is_range:
+            lines.append(_escape(f"Släpptes {_sv_date(wine.release_date)}"))
 
         price_text = f"{int(wine.price)} kr" if wine.price else "köp"
         sb_label = _escape(f"Systembolaget: {price_text}")

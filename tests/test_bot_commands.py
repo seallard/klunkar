@@ -24,6 +24,8 @@ def fake_state(monkeypatch):
         wine_type_filter=None,
         country_filter=None,
         preview_date=None,
+        release_window=None,
+        recent=[],
         upcoming=[],
         past=[],
         countries=[],
@@ -51,7 +53,7 @@ def fake_state(monkeypatch):
         bot.db, "get_subscriber_country_filter", lambda c, chat: state.country_filter
     )
     monkeypatch.setattr(bot.db, "get_release_countries", lambda c, d: state.countries)
-    monkeypatch.setattr(bot, "_resolve_release_countries", lambda c: state.countries)
+    monkeypatch.setattr(bot, "_resolve_release_countries", lambda c, chat: state.countries)
     monkeypatch.setattr(bot.db, "get_upcoming_release_dates", lambda c, since: state.upcoming)
     monkeypatch.setattr(bot.db, "get_past_release_dates_with_data", lambda c, since: state.past)
     monkeypatch.setattr(bot.db, "get_release_type_counts", lambda c, d: {})
@@ -86,8 +88,18 @@ def fake_state(monkeypatch):
 
     def _set_preview_date(conn, chat, value):
         state.preview_date = value
+        state.release_window = None
 
     monkeypatch.setattr(bot.db, "set_subscriber_preview_date", _set_preview_date)
+
+    def _set_release_window(conn, chat, value):
+        state.release_window = value
+
+    monkeypatch.setattr(bot.db, "set_subscriber_release_window", _set_release_window)
+    monkeypatch.setattr(
+        bot.db, "get_subscriber_release_window", lambda c, chat: state.release_window
+    )
+    monkeypatch.setattr(bot.db, "get_recent_release_dates", lambda c, n: state.recent[: n or None])
 
     return state, sent
 
@@ -234,7 +246,7 @@ def test_recent_no_past_release(fake_state, monkeypatch):
     _, sent = fake_state
     monkeypatch.setattr(bot.db, "get_last_release_with_data", lambda c: None)
 
-    bot._handle_recent(789, MagicMock())
+    bot._handle_recent(789, "/recent", MagicMock())
 
     assert any("Inga tidigare släpp" in msg for _, msg in sent)
 
@@ -252,7 +264,7 @@ def test_recent_sends_ranked_for_last_release(fake_state, monkeypatch):
 
     monkeypatch.setattr(bot, "_send_ranked", fake_send_ranked)
 
-    bot._handle_recent(789, MagicMock())
+    bot._handle_recent(789, "/recent", MagicMock())
 
     assert called["args"] == (789, last, "munskankarna")
     # _send_ranked succeeded → no fallback empty-view message
@@ -265,7 +277,7 @@ def test_recent_empty_view_when_filters_exclude_all(fake_state, monkeypatch):
     monkeypatch.setattr(bot.db, "get_last_release_with_data", lambda c: last)
     monkeypatch.setattr(bot, "_send_ranked", lambda *a, **kw: False)
 
-    bot._handle_recent(789, MagicMock())
+    bot._handle_recent(789, "/recent", MagicMock())
 
     assert any("matchar dina filter" in msg for _, msg in sent)
     assert any("24 april 2026" in msg for _, msg in sent)
@@ -904,3 +916,92 @@ def test_hub_clear_resets_country_filter(fake_state):
     state.country_filter = ["Italien"]
     bot._handle_hub_callback(123, 99, "clear", MagicMock())
     assert state.country_filter is None
+
+
+# ---- Release window (list several past releases together) ---------------
+
+RECENT = [date(2026, 12, 18), date(2026, 12, 11), date(2026, 12, 4)]
+
+
+@pytest.fixture
+def ranked_calls(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        bot, "_send_ranked", lambda chat, conn, releases, source: calls.append(releases) or True
+    )
+    return calls
+
+
+@pytest.mark.parametrize(
+    "arg,expected",
+    [("4", 4), ("alla", 0), ("ALL", 0), ("0", None), ("-1", None), ("x", None), ("9999", None)],
+)
+def test_parse_window_arg(arg, expected):
+    assert bot.parse_window_arg(arg) == expected
+
+
+def test_recent_with_count_lists_window_and_remembers_it(fake_state, ranked_calls):
+    state, _ = fake_state
+    state.recent = RECENT
+
+    bot._handle_recent(123, "/recent 2", MagicMock())
+
+    assert ranked_calls == [RECENT[:2]]
+    assert state.release_window == 2
+
+
+def test_recent_all_lists_every_release(fake_state, ranked_calls):
+    state, _ = fake_state
+    state.recent = RECENT
+
+    bot._handle_recent(123, "/recent alla", MagicMock())
+
+    assert ranked_calls == [RECENT]
+    assert state.release_window == 0
+
+
+def test_recent_invalid_count_leaves_selection(fake_state, ranked_calls):
+    state, sent = fake_state
+
+    bot._handle_recent(123, "/recent många", MagicMock())
+
+    assert ranked_calls == []
+    assert state.release_window is None
+    assert any("Ange antal släpp" in msg for _, msg in sent)
+
+
+def test_filter_and_source_changes_keep_listing_the_window(fake_state, ranked_calls):
+    state, _ = fake_state
+    state.recent = RECENT
+    state.release_window = 0  # "all" is falsy but still a selection
+
+    bot._handle_budget(123, "/budget 200", MagicMock())
+    bot._handle_source(123, "/source vivino", MagicMock())
+
+    assert ranked_calls == [RECENT, RECENT]
+
+
+def test_hub_window_pick_show_then_single_release_clears_it(fake_state, ranked_calls):
+    state, _ = fake_state
+    state.recent = RECENT
+
+    bot._handle_hub_callback(123, 99, "rel:all", MagicMock())
+    assert state.release_window == 0
+    assert "Alla släpp" in state.edits[-1][2]
+
+    bot._handle_hub_callback(123, 99, "show", MagicMock())
+    assert ranked_calls == [RECENT]
+
+    bot._handle_hub_callback(123, 99, "rel:2026-12-11", MagicMock())
+    assert state.release_window is None
+    assert "11 december 2026" in state.edits[-1][2]
+
+
+def test_release_picker_marks_active_window():
+    row = bot._release_picker_keyboard([], RECENT, 0)["inline_keyboard"][0]
+    assert [b["text"] for b in row] == ["Senaste 4", "Senaste 8", "✅ Alla"]
+    assert [b["callback_data"] for b in row] == ["hub:rel:last4", "hub:rel:last8", "hub:rel:all"]
+
+
+def test_empty_view_message_for_window():
+    assert "de 3 senaste släppen" in bot._empty_view_message(RECENT)

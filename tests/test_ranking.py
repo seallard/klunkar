@@ -192,3 +192,22 @@ def test_countries_filter_drops_other_countries(monkeypatch):
         MagicMock(), RD, source="vivino", countries={"Italien", "Frankrike"}
     )
     assert {r.wine.sb_product_number for r in out} == {"1", "2"}
+
+
+def test_multiple_releases_pool_and_list_repeated_wine_once(monkeypatch):
+    older = date(2026, 4, 17)
+    repeat_old = _wine("1", "Repeat").model_copy(update={"release_date": older})
+    rows = [  # newest release first, as the DB returns them
+        (_wine("1", "Repeat"), {"munskankarna": _munskankarna(15)}),
+        (repeat_old, {"munskankarna": _munskankarna(18)}),
+        (
+            _wine("2", "Old best").model_copy(update={"release_date": older}),
+            {"munskankarna": _munskankarna(17)},
+        ),
+    ]
+    monkeypatch.setattr(ranking.db, "get_wines_with_enrichments", lambda c, d: rows)
+    out = ranking.build_ranked_view(MagicMock(), [RD, older], source="munskankarna")
+    assert [(r.wine.name, r.wine.release_date) for r in out] == [
+        ("Old best", older),
+        ("Repeat", RD),
+    ]

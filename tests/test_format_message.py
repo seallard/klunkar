@@ -260,3 +260,18 @@ def test_format_message_omits_count_line_when_no_counts():
     )
     out = format_message([rw], RD, source="munskankarna")
     assert "viner ·" not in out and "0 viner" not in out
+
+
+def test_format_message_for_several_releases_shows_range_and_wine_dates():
+    out = format_message([_ranked(_wine())], [RD, date(2026, 4, 17)], source="munskankarna")
+    assert "2 senaste släppen" in out
+    assert "17 april 2026 – 24 april 2026" in out
+    assert "Släpptes 24 april 2026" in out
+    assert "kan vara slutsålda" in out
+
+
+def test_format_message_single_release_has_no_range_text():
+    wines = [_ranked(_wine())]
+    out = format_message(wines, RD, source="munskankarna")
+    assert "Släpptes" not in out and "slutsålda" not in out
+    assert format_message(wines, [RD], source="munskankarna") == out

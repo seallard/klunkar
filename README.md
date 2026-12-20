@@ -29,6 +29,7 @@ A `/recent` reply by default — and the same list once a budget and Munskänkar
 | `/stop` | Unsubscribe |
 | `/next` | Top wines for the next upcoming release |
 | `/recent` | Top wines from the most recent release |
+| `/recent 4` | Top wines across the 4 most recent releases (any number, or `alla` for all) |
 | `/old 2026-04-24` | Top wines from a specific past release |
 | `/releases` | Upcoming release dates (next 90 days) |
 | `/source` | Choose ranking source (Munskänkarna or Vivino) |

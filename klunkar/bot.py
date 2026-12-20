@@ -1,6 +1,6 @@
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, timedelta
 
 import httpx
@@ -102,7 +102,10 @@ def _get_updates(base: str, client: httpx.Client, offset: int) -> list[dict]:
 
 
 def _send_ranked(
-    chat_id: int, conn: psycopg.Connection, release_date: date, source: Source | str
+    chat_id: int,
+    conn: psycopg.Connection,
+    releases: date | Sequence[date],
+    source: Source | str,
 ) -> bool:
     value_filter = db.get_subscriber_value_filter(conn, chat_id)
     value_set = set(value_filter) if value_filter else None
@@ -112,7 +115,7 @@ def _send_ranked(
     country_set = set(country_filter) if country_filter else None
     ranked = ranking.build_ranked_view(
         conn,
-        release_date,
+        releases,
         source=source,
         value_ratings=value_set,
         wine_types=type_set,
@@ -121,12 +124,12 @@ def _send_ranked(
     if not ranked:
         return False
     max_price = db.get_subscriber_budget(conn, chat_id)
-    type_counts = db.get_release_type_counts(conn, release_date)
+    type_counts = db.get_release_type_counts(conn, releases)
     send_message(
         chat_id,
         format_message(
             ranked,
-            release_date,
+            releases,
             source=source,
             max_price=max_price,
             value_ratings=value_set,
@@ -145,11 +148,36 @@ def _resolve_active_date(conn: psycopg.Connection) -> date | None:
     return db.get_last_release_with_data(conn)
 
 
-def _empty_view_message(target: date) -> str:
+def _selected_range(conn: psycopg.Connection, chat_id: int) -> list[date]:
+    """Releases in the user's selected window, or [] when a single release is selected."""
+    window = db.get_subscriber_release_window(conn, chat_id)
+    return [] if window is None else db.get_recent_release_dates(conn, window)
+
+
+def _resolve_target(conn: psycopg.Connection, chat_id: int) -> date | list[date] | None:
+    """What to list after a filter change: the user's window, their picked release,
+    or the active release."""
     return (
-        f"Inga viner för {_sv_date(target)} matchar dina filter. "
-        "Se /settings för aktuella inställningar."
+        _selected_range(conn, chat_id)
+        or db.get_subscriber_preview_date(conn, chat_id)
+        or _resolve_active_date(conn)
     )
+
+
+def _window_label(window: int) -> str:
+    if window == 0:
+        return "Alla släpp"
+    return "Senaste släppet" if window == 1 else f"Senaste {window} släppen"
+
+
+def _empty_view_message(target: date | Sequence[date]) -> str:
+    if isinstance(target, date):
+        label = _sv_date(target)
+    elif len(target) == 1:
+        label = _sv_date(target[0])
+    else:
+        label = f"de {len(target)} senaste släppen"
+    return f"Inga viner för {label} matchar dina filter. Se /settings för aktuella inställningar."
 
 
 def _handle_start(chat_id: int, conn: psycopg.Connection) -> None:
@@ -187,7 +215,7 @@ def _handle_budget(chat_id: int, text: str, conn: psycopg.Connection) -> None:
     db.set_subscriber_budget(conn, chat_id, max_price)
     send_message(chat_id, _escape(f"Budget satt till {int(max_price)} kr."))
 
-    target = db.get_subscriber_preview_date(conn, chat_id) or _resolve_active_date(conn)
+    target = _resolve_target(conn, chat_id)
     if target:
         source = db.get_subscriber_rank_source(conn, chat_id)
         _send_ranked(chat_id, conn, target, source)
@@ -214,7 +242,7 @@ def _source_picker_text(current: Source) -> str:
 
 def _handle_source(chat_id: int, text: str, conn: psycopg.Connection) -> None:
     parts = text.split()
-    target = _resolve_active_date(conn)
+    target = _selected_range(conn, chat_id) or _resolve_active_date(conn)
 
     if len(parts) < 2:
         current = db.get_subscriber_rank_source(conn, chat_id)
@@ -252,7 +280,7 @@ def _handle_source_callback(
         _source_picker_text(choice),
         reply_markup=_source_keyboard(choice),
     )
-    target = _resolve_active_date(conn)
+    target = _selected_range(conn, chat_id) or _resolve_active_date(conn)
     if target and not _send_ranked(chat_id, conn, target, choice):
         send_message(chat_id, _escape(_empty_view_message(target)))
     log.info("/source callback %s from %d", choice, chat_id)
@@ -330,7 +358,7 @@ def _handle_value(chat_id: int, text: str, conn: psycopg.Connection) -> None:
         _escape(f"Prisvärdhetsfilter satt till: {', '.join(resolved)}."),
     )
 
-    target = db.get_subscriber_preview_date(conn, chat_id) or _resolve_active_date(conn)
+    target = _resolve_target(conn, chat_id)
     if target:
         source = db.get_subscriber_rank_source(conn, chat_id)
         if not _send_ranked(chat_id, conn, target, source):
@@ -349,7 +377,7 @@ def _handle_value_callback(
             final = _escape("Prisvärdhetsfilter borttaget — alla nivåer visas.")
         edit_message_text(chat_id, message_id, final)
 
-        target = db.get_subscriber_preview_date(conn, chat_id) or _resolve_active_date(conn)
+        target = _resolve_target(conn, chat_id)
         if target:
             source = db.get_subscriber_rank_source(conn, chat_id)
             if not _send_ranked(chat_id, conn, target, source):
@@ -428,7 +456,7 @@ def _handle_winetype_callback(
             final = _escape("Vintypfilter borttaget — alla vintyper visas.")
         edit_message_text(chat_id, message_id, final)
 
-        target = db.get_subscriber_preview_date(conn, chat_id) or _resolve_active_date(conn)
+        target = _resolve_target(conn, chat_id)
         if target:
             source = db.get_subscriber_rank_source(conn, chat_id)
             if not _send_ranked(chat_id, conn, target, source):
@@ -478,6 +506,11 @@ def _handle_hub_callback(
         return
 
     if sub == "show":
+        window = db.get_subscriber_release_window(conn, chat_id)
+        if window is not None:
+            _send_for_window(chat_id, window, conn)
+            log.info("hub:show window=%d from %d", window, chat_id)
+            return
         target = _selected_release(conn, chat_id)
         if target is None:
             send_message(chat_id, _escape("Inga släpp finns ännu."))
@@ -504,10 +537,18 @@ def _handle_hub_callback(
                 chat_id,
                 message_id,
                 "*Välj släpp*",
-                reply_markup=_releases_keyboard(
-                    upcoming, past, callback_prefix="hub:rel", back_data="hub:open"
+                reply_markup=_release_picker_keyboard(
+                    upcoming, past, db.get_subscriber_release_window(conn, chat_id)
                 ),
             )
+            return
+        if rest in _WINDOW_TOKENS:
+            window = _WINDOW_TOKENS[rest]
+            db.set_subscriber_release_window(conn, chat_id, window)
+            edit_message_text(
+                chat_id, message_id, _hub_text(conn, chat_id), reply_markup=_hub_keyboard()
+            )
+            log.info("hub:rel window=%d from %d", window, chat_id)
             return
         try:
             target = date.fromisoformat(rest)
@@ -620,7 +661,7 @@ def _handle_hub_callback(
         return
 
     if sub == "cnt":
-        available = _resolve_release_countries(conn)
+        available = _resolve_release_countries(conn, chat_id)
         if not rest:  # open
             active = db.get_subscriber_country_filter(conn, chat_id) or []
             if not available:
@@ -736,15 +777,15 @@ def _country_keyboard(
     return {"inline_keyboard": rows}
 
 
-def _resolve_release_countries(conn: psycopg.Connection) -> list[str]:
-    target = _resolve_active_date(conn)
+def _resolve_release_countries(conn: psycopg.Connection, chat_id: int) -> list[str]:
+    target = _selected_range(conn, chat_id) or _resolve_active_date(conn)
     return db.get_release_countries(conn, target) if target else []
 
 
 def _handle_country(chat_id: int, text: str, conn: psycopg.Connection) -> None:
     parts = text.split(maxsplit=1)
     arg = parts[1] if len(parts) >= 2 else ""
-    available = _resolve_release_countries(conn)
+    available = _resolve_release_countries(conn, chat_id)
 
     if not arg.strip():
         active = db.get_subscriber_country_filter(conn, chat_id) or []
@@ -786,7 +827,7 @@ def _handle_country(chat_id: int, text: str, conn: psycopg.Connection) -> None:
     db.set_subscriber_country_filter(conn, chat_id, resolved)
     send_message(chat_id, _escape(f"Landfilter satt till: {', '.join(resolved)}."))
 
-    target = db.get_subscriber_preview_date(conn, chat_id) or _resolve_active_date(conn)
+    target = _resolve_target(conn, chat_id)
     if target:
         source = db.get_subscriber_rank_source(conn, chat_id)
         if not _send_ranked(chat_id, conn, target, source):
@@ -805,7 +846,7 @@ def _handle_country_callback(
             final = _escape("Landfilter borttaget — alla länder visas.")
         edit_message_text(chat_id, message_id, final)
 
-        target = db.get_subscriber_preview_date(conn, chat_id) or _resolve_active_date(conn)
+        target = _resolve_target(conn, chat_id)
         if target:
             source = db.get_subscriber_rank_source(conn, chat_id)
             if not _send_ranked(chat_id, conn, target, source):
@@ -813,7 +854,7 @@ def _handle_country_callback(
         log.info("/country callback done from %d → %s", chat_id, active or "[cleared]")
         return
 
-    available = _resolve_release_countries(conn)
+    available = _resolve_release_countries(conn, chat_id)
     if payload not in available:
         log.warning("country callback unknown country: %r (available=%r)", payload, available)
         return
@@ -862,7 +903,7 @@ def _handle_winetype(chat_id: int, text: str, conn: psycopg.Connection) -> None:
         _escape(f"Vintypfilter satt till: {', '.join(resolved)}."),
     )
 
-    target = db.get_subscriber_preview_date(conn, chat_id) or _resolve_active_date(conn)
+    target = _resolve_target(conn, chat_id)
     if target:
         source = db.get_subscriber_rank_source(conn, chat_id)
         if not _send_ranked(chat_id, conn, target, source):
@@ -901,7 +942,7 @@ def _handle_clear(chat_id: int, conn: psycopg.Connection) -> None:
             ),
         )
 
-        target = db.get_subscriber_preview_date(conn, chat_id) or _resolve_active_date(conn)
+        target = _resolve_target(conn, chat_id)
         if target and not _send_ranked(chat_id, conn, target, source):
             send_message(chat_id, _escape(_empty_view_message(target)))
     log.info("/clear from %d → %s", chat_id, cleared or "[noop]")
@@ -920,6 +961,16 @@ def _send_for_date(chat_id: int, target: date, conn: psycopg.Connection) -> None
     source = db.get_subscriber_rank_source(conn, chat_id)
     if not _send_ranked(chat_id, conn, target, source):
         send_message(chat_id, _escape(_empty_view_message(target)))
+
+
+def _send_for_window(chat_id: int, window: int, conn: psycopg.Connection) -> None:
+    releases = db.get_recent_release_dates(conn, window)
+    if not releases:
+        send_message(chat_id, _escape("Inga tidigare släpp hittades."))
+        return
+    source = db.get_subscriber_rank_source(conn, chat_id)
+    if not _send_ranked(chat_id, conn, releases, source):
+        send_message(chat_id, _escape(_empty_view_message(releases)))
 
 
 def _handle_next(chat_id: int, conn: psycopg.Connection) -> None:
@@ -970,7 +1021,28 @@ def _handle_old_callback(
     log.info("old callback %s from %d", target, chat_id)
 
 
-def _handle_recent(chat_id: int, conn: psycopg.Connection) -> None:
+def parse_window_arg(arg: str) -> int | None:
+    """'4' → 4, 'alla' → 0 (all releases). None when invalid."""
+    arg = arg.strip().lower()
+    if arg in ("alla", "all"):
+        return 0
+    if not (arg.isascii() and arg.isdigit()) or len(arg) > 3:
+        return None
+    return int(arg) or None
+
+
+def _handle_recent(chat_id: int, text: str, conn: psycopg.Connection) -> None:
+    parts = text.split()
+    if len(parts) >= 2:
+        window = parse_window_arg(parts[1])
+        if window is None:
+            send_message(chat_id, _escape("Ange antal släpp, t.ex. /recent 4, eller /recent alla."))
+            return
+        db.set_subscriber_release_window(conn, chat_id, window)
+        _send_for_window(chat_id, window, conn)
+        log.info("/recent window=%d from %d", window, chat_id)
+        return
+
     target = db.get_last_release_with_data(conn)
     if target is None:
         send_message(chat_id, "Inga tidigare släpp hittades\\.")
@@ -1013,6 +1085,26 @@ def _releases_keyboard(
     return {"inline_keyboard": rows}
 
 
+# Callback tokens for "the last N releases" in the hub's release picker (0 = all).
+_WINDOW_TOKENS: dict[str, int] = {"last4": 4, "last8": 8, "all": 0}
+
+
+def _release_picker_keyboard(
+    upcoming: list[date], past: list[date], active_window: int | None
+) -> dict:
+    """Hub release picker: windows on top, then the individual releases."""
+    window_row = [
+        {
+            "text": f"{'✅ ' if window == active_window else ''}"
+            f"{'Alla' if window == 0 else f'Senaste {window}'}",
+            "callback_data": f"hub:rel:{token}",
+        }
+        for token, window in _WINDOW_TOKENS.items()
+    ]
+    releases = _releases_keyboard(upcoming, past, callback_prefix="hub:rel", back_data="hub:open")
+    return {"inline_keyboard": [window_row, *releases["inline_keyboard"]]}
+
+
 def _handle_releases(chat_id: int, conn: psycopg.Connection) -> None:
     upcoming = db.get_upcoming_release_dates(conn, date.today())
     past = list(reversed(db.get_past_release_dates_with_data(conn, since=date.min)))
@@ -1048,13 +1140,17 @@ def _hub_text(conn: psycopg.Connection, chat_id: int) -> str:
     value_filter = db.get_subscriber_value_filter(conn, chat_id)
     wine_type_filter = db.get_subscriber_wine_type_filter(conn, chat_id)
     country_filter = db.get_subscriber_country_filter(conn, chat_id)
-    selected = _selected_release(conn, chat_id)
+    window = db.get_subscriber_release_window(conn, chat_id)
+    if window is not None:
+        release_text = _window_label(window)
+    else:
+        selected = _selected_release(conn, chat_id)
+        release_text = _sv_date(selected) if selected else "okänt"
 
     budget_text = f"{int(budget)} kr" if budget is not None else "ingen"
     value_text = ", ".join(value_filter) if value_filter else "alla"
     type_text = ", ".join(wine_type_filter) if wine_type_filter else "alla"
     country_text = ", ".join(country_filter) if country_filter else "alla"
-    release_text = _sv_date(selected) if selected else "okänt"
 
     return "\n".join(
         [
@@ -1067,7 +1163,7 @@ def _hub_text(conn: psycopg.Connection, chat_id: int) -> str:
             f"*Land:* {_escape(country_text)}",
             f"*Prisvärdhet:* {_escape(value_text)}",
             "",
-            f"_{_escape('Inställningarna gäller även för notisen dagen innan varje släpp.')}_",
+            f"_{_escape('Filtren gäller även för notisen dagen innan varje släpp.')}_",
         ]
     )
 
@@ -1146,6 +1242,7 @@ def _handle_help(chat_id: int) -> None:
         "*Listor*\n"
         "/next — nästa släpp\n"
         "/recent — senaste släpp\n"
+        "/recent 4 — de 4 senaste släppen ihop \\(eller /recent alla\\)\n"
         "/old — välj tidigare släpp\n"
         "/releases — alla tillgängliga släpp\n\n"
         "*Filter*\n"
@@ -1172,7 +1269,7 @@ _HANDLERS: dict[str, Callable[[int, str, psycopg.Connection], None]] = {
     "/clear": lambda c, t, conn: _handle_clear(c, conn),
     "/next": lambda c, t, conn: _handle_next(c, conn),
     "/old": _handle_old,
-    "/recent": lambda c, t, conn: _handle_recent(c, conn),
+    "/recent": _handle_recent,
     "/releases": lambda c, t, conn: _handle_releases(c, conn),
     "/settings": lambda c, t, conn: _handle_settings(c, conn),
     "/help": lambda c, t, conn: _handle_help(c),

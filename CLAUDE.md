@@ -59,6 +59,7 @@ Schema is recreated by `klunkar migrate` (idempotent). Key tables:
 - `subscribers.value_filter TEXT[]` — Munskänkarna value-rating filter (e.g. `{fynd}`); NULL = all categories
 - `subscribers.wine_type_filter TEXT[]` — wine-type filter using SB's `categoryLevel2` strings (e.g. `{Rött vin, Vitt vin}`); NULL = all types
 - `subscribers.country_filter TEXT[]` — country filter using SB's `country` strings (e.g. `{Italien, Frankrike}`); NULL = all countries
+- `subscribers.release_window INT` — list the N most recent launched releases together (0 = all); NULL = a single release (`last_preview_date`). Picking a single release clears it. Affects on-demand lists only, never notifications
 - `wines.country` — added per-wine; NULL on rows fetched before this column existed (re-fetch via `klunkar refetch <date>` to populate)
 - `subscribers.created_at` — used by `get_subscribers_to_notify_for` to gate retroactive sends to subscribers who were active at the original notification window (recent joiners get the welcome message instead)
 
