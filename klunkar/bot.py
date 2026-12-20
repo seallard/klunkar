@@ -8,7 +8,15 @@ import psycopg
 
 from klunkar import config, db, ranking
 from klunkar.models import Source
-from klunkar.release import _escape, _source_label, _sv_date, format_message
+from klunkar.release import (
+    _escape,
+    _source_label,
+    _sv_date,
+    format_message,
+    page_count,
+    page_keyboard,
+    within_budget,
+)
 from klunkar.telegram import answer_callback_query, edit_message_text, send_message
 
 log = logging.getLogger(__name__)
@@ -101,12 +109,14 @@ def _get_updates(base: str, client: httpx.Client, offset: int) -> list[dict]:
     return r.json().get("result", [])
 
 
-def _send_ranked(
+def _render_ranked(
     chat_id: int,
     conn: psycopg.Connection,
     releases: date | Sequence[date],
     source: Source | str,
-) -> bool:
+    page: int = 0,
+) -> tuple[str, dict | None] | None:
+    """(text, keyboard) for one page of the user's list; None when nothing matches."""
     value_filter = db.get_subscriber_value_filter(conn, chat_id)
     value_set = set(value_filter) if value_filter else None
     type_filter = db.get_subscriber_wine_type_filter(conn, chat_id)
@@ -121,24 +131,63 @@ def _send_ranked(
         wine_types=type_set,
         countries=country_set,
     )
-    if not ranked:
-        return False
     max_price = db.get_subscriber_budget(conn, chat_id)
-    type_counts = db.get_release_type_counts(conn, releases)
-    send_message(
-        chat_id,
-        format_message(
-            ranked,
-            releases,
-            source=source,
-            max_price=max_price,
-            value_ratings=value_set,
-            wine_types=type_set,
-            countries=country_set,
-            type_counts=type_counts,
-        ),
+    ranked = within_budget(ranked, max_price)
+    if not ranked:
+        return None
+    # An old message's buttons can point past the end if filters changed since.
+    page = min(page, page_count(len(ranked)) - 1)
+    text = format_message(
+        ranked,
+        releases,
+        source=source,
+        max_price=max_price,
+        value_ratings=value_set,
+        wine_types=type_set,
+        countries=country_set,
+        type_counts=db.get_release_type_counts(conn, releases),
+        page=page,
     )
+    return text, page_keyboard(len(ranked), releases, page)
+
+
+def _send_ranked(
+    chat_id: int,
+    conn: psycopg.Connection,
+    releases: date | Sequence[date],
+    source: Source | str,
+) -> bool:
+    rendered = _render_ranked(chat_id, conn, releases, source)
+    if rendered is None:
+        return False
+    text, keyboard = rendered
+    send_message(chat_id, text, reply_markup=keyboard)
     return True
+
+
+def _handle_page_callback(
+    chat_id: int, message_id: int, payload: str, conn: psycopg.Connection
+) -> None:
+    """Flip a list in place. Uses the message's releases but the user's current filters."""
+    page_raw, _, selection = payload.partition(":")
+    releases: date | list[date]
+    try:
+        page = max(0, int(page_raw))
+        if selection.startswith("w"):
+            releases = db.get_recent_release_dates(conn, int(selection[1:]))
+        else:
+            releases = date.fromisoformat(selection)
+    except ValueError:
+        log.warning("Bad page callback payload: %r", payload)
+        return
+    source = db.get_subscriber_rank_source(conn, chat_id)
+    rendered = _render_ranked(chat_id, conn, releases, source, page)
+    if rendered is None:
+        send_message(chat_id, _escape(_empty_view_message(releases)))
+        return
+    text, keyboard = rendered
+    edit_message_text(chat_id, message_id, text, reply_markup=keyboard)
+    log.info("page %d of %s from %d", page, selection, chat_id)
 
 
 def _resolve_active_date(conn: psycopg.Connection) -> date | None:
@@ -197,7 +246,7 @@ def _handle_budget(chat_id: int, text: str, conn: psycopg.Connection) -> None:
     if len(parts) < 2:
         current = db.get_subscriber_budget(conn, chat_id)
         if current is None:
-            status = "Ingen budget satt — du får alla tio bästa vinerna."
+            status = "Ingen budget satt — alla viner visas."
         else:
             status = f"Aktuell budget: {int(current)} kr."
         send_message(
@@ -218,7 +267,8 @@ def _handle_budget(chat_id: int, text: str, conn: psycopg.Connection) -> None:
     target = _resolve_target(conn, chat_id)
     if target:
         source = db.get_subscriber_rank_source(conn, chat_id)
-        _send_ranked(chat_id, conn, target, source)
+        if not _send_ranked(chat_id, conn, target, source):
+            send_message(chat_id, _escape(_empty_view_message(target)))
     log.info("/budget from %d", chat_id)
 
 
@@ -1338,6 +1388,8 @@ def _handle_callback_query(query: dict, conn: psycopg.Connection) -> None:
             _handle_country_callback(chat_id, message_id, payload, conn)
         elif prefix == "hub":
             _handle_hub_callback(chat_id, message_id, payload, conn)
+        elif prefix == "pg":
+            _handle_page_callback(chat_id, message_id, payload, conn)
         elif prefix == "old":
             _handle_old_callback(chat_id, message_id, payload, conn)
         else:

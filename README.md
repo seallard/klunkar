@@ -41,6 +41,8 @@ A `/recent` reply by default — and the same list once a budget and Munskänkar
 | `/settings` | Show your current settings |
 | `/help` | Show the command list |
 
+Lists show ten wines at a time, with buttons to page through the rest.
+
 ## How it works
 
 The Systembolaget product list is the spine — every wine in an upcoming release is fetched and persisted. **Enrichers** (one per source) attach per-source payloads (Vivino rating, Munskänkarna review, …) keyed on `(release_date, sb_product_number, source)`. Ranking is a query-time projection over a single source — no cross-source score merging.

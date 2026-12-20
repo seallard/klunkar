@@ -1,7 +1,7 @@
 # klunkar
 
 ## Project Summary
-Telegram bot that texts subscribers the top 10 wines from Systembolaget's upcoming *tillfälliga sortiment* release. Each subscriber picks which source ranks their list — currently Munskänkarna (default), Vivino, or Vinbanken — sent the day before each release (and again when a late-publishing source like Munskänkarna lands).
+Telegram bot that texts subscribers the top 10 wines from Systembolaget's upcoming *tillfälliga sortiment* release (with previous/next buttons to page through the rest). Each subscriber picks which source ranks their list — currently Munskänkarna (default), Vivino, or Vinbanken — sent the day before each release (and again when a late-publishing source like Munskänkarna lands).
 
 One Python package, one CLI (`klunkar`), **two processes** running from the same codebase:
 

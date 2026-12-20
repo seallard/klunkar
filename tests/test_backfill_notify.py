@@ -68,7 +68,9 @@ def fake_db(monkeypatch):
 
     sent_messages = []
     monkeypatch.setattr(
-        release, "send_message", lambda chat_id, msg: sent_messages.append((chat_id, msg))
+        release,
+        "send_message",
+        lambda chat_id, msg, reply_markup=None: sent_messages.append((chat_id, msg)),
     )
     calls.sent = sent_messages
 

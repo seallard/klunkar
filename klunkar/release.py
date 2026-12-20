@@ -214,6 +214,7 @@ def _notify_subscribers(
                     type_counts=type_counts,
                     is_backfill=is_backfill,
                 ),
+                reply_markup=page_keyboard(len(within_budget(ranked, sub.max_price)), release_date),
             )
             db.mark_notified_subscriber(conn, release_date, sub.chat_id)
             sent += 1
@@ -325,6 +326,40 @@ def _format_type_counts(type_counts: dict[str, int]) -> str:
     return " · ".join(parts)
 
 
+def within_budget(wines: list[RankedWine], max_price: float | None) -> list[RankedWine]:
+    if not max_price:
+        return wines
+    return [w for w in wines if (w.wine.price or 0) <= max_price]
+
+
+def page_count(total: int) -> int:
+    return max(1, -(-total // config.TOP_N))
+
+
+def page_keyboard(total: int, releases: date | Sequence[date], page: int = 0) -> dict | None:
+    """Previous/next buttons for a ranked list, or None when it fits on one page.
+
+    callback_data is `pg:<page>:<selection>`, where selection is an ISO date or
+    `w<N>` for the N most recent releases. Handled by the bot process, so it also
+    works on notifications sent by check-release.
+    """
+    pages = page_count(total)
+    if pages == 1:
+        return None
+    if isinstance(releases, date):
+        selection = releases.isoformat()
+    elif len(releases) == 1:
+        selection = releases[0].isoformat()
+    else:
+        selection = f"w{len(releases)}"
+    row = []
+    if page > 0:
+        row.append({"text": "◀ Föregående", "callback_data": f"pg:{page - 1}:{selection}"})
+    if page < pages - 1:
+        row.append({"text": "Nästa ▶", "callback_data": f"pg:{page + 1}:{selection}"})
+    return {"inline_keyboard": [row]}
+
+
 def format_message(
     wines: list[RankedWine],
     releases: date | Sequence[date],
@@ -336,11 +371,13 @@ def format_message(
     countries: set[str] | None = None,
     type_counts: dict[str, int] | None = None,
     is_backfill: bool = False,
+    page: int = 0,
 ) -> str:
     source = Source(source)
-    if max_price:
-        wines = [w for w in wines if (w.wine.price or 0) <= max_price]
-    wines = wines[: config.TOP_N]
+    wines = within_budget(wines, max_price)
+    total = len(wines)
+    start = page * config.TOP_N
+    wines = wines[start : start + config.TOP_N]
 
     dates = [releases] if isinstance(releases, date) else sorted(releases)
     is_range = len(dates) > 1
@@ -367,6 +404,8 @@ def format_message(
     if value_ratings:
         cats = ", ".join(sorted(value_ratings))
         lines.append(_escape(f"Prisvärdhet: {cats}"))
+    if total > config.TOP_N:
+        lines.append(_escape(f"Visar {start + 1}–{start + len(wines)} av {total}"))
     if is_range:
         lines.append(f"_{_escape('Viner från äldre släpp kan vara slutsålda.')}_")
     lines.append("")

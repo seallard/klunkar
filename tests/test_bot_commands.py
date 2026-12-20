@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from klunkar import bot
+from klunkar.models import RankedWine, Wine
 
 
 @pytest.fixture
@@ -1005,3 +1006,68 @@ def test_release_picker_marks_active_window():
 
 def test_empty_view_message_for_window():
     assert "de 3 senaste släppen" in bot._empty_view_message(RECENT)
+
+
+# ---- Paging -------------------------------------------------------------
+
+
+@pytest.fixture
+def ranked_wines(monkeypatch):
+    """12 wines priced 100..111; records which releases were ranked."""
+    wines = [
+        RankedWine(
+            rank_score=0,
+            wine=Wine(
+                sb_product_number=str(i),
+                sb_product_id=str(i),
+                release_date=RECENT[0],
+                name=f"Vin{i:02}",
+                producer="P",
+                sb_url="https://sb/x",
+                price=100 + i,
+            ),
+        )
+        for i in range(12)
+    ]
+    calls = []
+    monkeypatch.setattr(
+        bot.ranking, "build_ranked_view", lambda c, rel, **kw: calls.append(rel) or wines
+    )
+    return calls
+
+
+def test_page_callback_edits_message_for_its_own_releases(fake_state, ranked_wines):
+    state, sent = fake_state
+    state.recent = RECENT
+
+    bot._handle_page_callback(1, 9, "1:2026-12-11", MagicMock())
+    bot._handle_page_callback(1, 9, "1:w2", MagicMock())
+
+    assert ranked_wines == [date(2026, 12, 11), RECENT[:2]]
+    assert all("Vin11" in e[2] and "Vin09" not in e[2] for e in state.edits)
+    assert sent == []
+
+
+def test_page_callback_clamps_when_list_has_shrunk(fake_state, ranked_wines):
+    state, _ = fake_state
+    state.budget = 102
+
+    bot._handle_page_callback(1, 9, "1:2026-12-11", MagicMock())
+
+    assert "Vin00" in state.edits[-1][2]
+
+
+def test_page_callback_ignores_bad_payload(fake_state, ranked_wines):
+    state, sent = fake_state
+    for payload in ("x:2026-12-11", "1:nope", "1:wx", "1"):
+        bot._handle_page_callback(1, 9, payload, MagicMock())
+    assert ranked_wines == [] and state.edits == [] and sent == []
+
+
+def test_budget_excluding_everything_says_so(fake_state, ranked_wines):
+    state, sent = fake_state
+    state.preview_date = RECENT[0]
+
+    bot._handle_budget(1, "/budget 50", MagicMock())
+
+    assert "Inga viner" in sent[-1][1]

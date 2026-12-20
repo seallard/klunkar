@@ -1,7 +1,7 @@
 from datetime import date
 
 from klunkar.models import RankedWine, Source, Wine
-from klunkar.release import format_message
+from klunkar.release import format_message, page_keyboard
 from klunkar.sources.munskankarna import MunskankarnaPayload
 from klunkar.sources.vinbanken import VinbankenPayload
 from klunkar.sources.vivino import VivinoPayload
@@ -275,3 +275,32 @@ def test_format_message_single_release_has_no_range_text():
     out = format_message(wines, RD, source="munskankarna")
     assert "Släpptes" not in out and "slutsålda" not in out
     assert format_message(wines, [RD], source="munskankarna") == out
+
+
+# ---- Paging -------------------------------------------------------------
+
+
+def _buttons(keyboard):
+    return [b["callback_data"] for b in keyboard["inline_keyboard"][0]]
+
+
+def test_format_message_pages_through_budget_filtered_wines():
+    wines = [_ranked(_wine(num=str(i), name=f"Vin{i:02}")) for i in range(23)]
+    wines.insert(0, _ranked(_wine(num="x", name="Dyrt", price=999)))
+    out = format_message(wines, RD, source="munskankarna", max_price=500, page=2)
+    assert "Visar 21–23 av 23" in out
+    assert "Vin20" in out and "Vin22" in out
+    assert "Vin19" not in out and "Dyrt" not in out
+
+
+def test_format_message_omits_page_line_when_everything_fits():
+    wines = [_ranked(_wine(num=str(i))) for i in range(10)]
+    assert "Visar" not in format_message(wines, RD, source="munskankarna")
+
+
+def test_page_keyboard_first_middle_last_and_single_page():
+    assert page_keyboard(10, RD) is None
+    assert _buttons(page_keyboard(21, RD, 0)) == ["pg:1:2026-04-24"]
+    assert _buttons(page_keyboard(21, RD, 1)) == ["pg:0:2026-04-24", "pg:2:2026-04-24"]
+    assert _buttons(page_keyboard(21, RD, 2)) == ["pg:1:2026-04-24"]
+    assert _buttons(page_keyboard(21, [RD, date(2026, 4, 17)])) == ["pg:1:w2"]
